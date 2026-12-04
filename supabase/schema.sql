@@ -1,6 +1,7 @@
 create table if not exists public.profiles (
   id uuid primary key references auth.users (id) on delete cascade,
   full_name text not null,
+  email text,
   role text not null default 'Colaborador'
     check (role in ('Administrador', 'Responsável', 'Colaborador')),
   department text not null default 'Sem departamento',
@@ -15,10 +16,16 @@ create table if not exists public.profiles (
 );
 
 alter table public.profiles add column if not exists job_title text not null default 'Colaborador';
+alter table public.profiles add column if not exists email text;
 alter table public.profiles add column if not exists hire_date date not null default current_date;
 alter table public.profiles add column if not exists is_active boolean not null default true;
 alter table public.profiles add column if not exists email_notifications boolean not null default true;
 alter table public.profiles add column if not exists in_app_notifications boolean not null default true;
+
+update public.profiles p
+set email = u.email
+from auth.users u
+where p.id = u.id and p.email is distinct from u.email;
 
 create table if not exists public.leave_requests (
   id uuid primary key default gen_random_uuid(),
@@ -109,7 +116,10 @@ create policy "leave_select_own_or_manager"
 drop policy if exists "leave_insert_own" on public.leave_requests;
 create policy "leave_insert_own"
   on public.leave_requests for insert to authenticated
-  with check (user_id = (select auth.uid()) or public.is_manager());
+  with check (
+    exists (select 1 from public.profiles p where p.id = user_id and p.is_active)
+    and (user_id = (select auth.uid()) or public.is_manager())
+  );
 
 drop policy if exists "leave_update_own_cancel_or_manager" on public.leave_requests;
 create policy "leave_update_own_cancel_or_manager"
@@ -184,10 +194,11 @@ security definer
 set search_path = ''
 as $$
 begin
-  insert into public.profiles (id, full_name)
+  insert into public.profiles (id, full_name, email)
   values (
     new.id,
-    coalesce(nullif(new.raw_user_meta_data ->> 'full_name', ''), split_part(coalesce(new.email, 'Colaborador'), '@', 1))
+    coalesce(nullif(new.raw_user_meta_data ->> 'full_name', ''), split_part(coalesce(new.email, 'Colaborador'), '@', 1)),
+    new.email
   );
   return new;
 end;
@@ -207,11 +218,11 @@ as $$
 begin
   if new.status is distinct from old.status and new.status in ('Aprovado', 'Rejeitado') then
     insert into public.notifications (user_id, title, message)
-    values (
-      new.user_id,
+    select p.id,
       case when new.status = 'Aprovado' then 'Pedido aprovado' else 'Pedido rejeitado' end,
       'O seu pedido de ' || to_char(new.start_date, 'DD/MM/YYYY') || ' a ' || to_char(new.end_date, 'DD/MM/YYYY') || ' foi ' || lower(new.status) || '.'
-    );
+    from public.profiles p
+    where p.id = new.user_id and p.in_app_notifications;
   end if;
   return new;
 end;
@@ -271,7 +282,9 @@ begin
     'Foi submetido um pedido de ' || to_char(new.start_date, 'DD/MM/YYYY') || ' a ' || to_char(new.end_date, 'DD/MM/YYYY') || '.'
   from public.profiles p
   where p.role in ('Administrador', 'Responsável')
-    and p.id <> new.user_id;
+    and p.id <> new.user_id
+    and p.is_active
+    and p.in_app_notifications;
   return new;
 end;
 $$;

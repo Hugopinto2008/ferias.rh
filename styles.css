@@ -205,6 +205,10 @@ h1 { font: 700 27px/1.2 Manrope, sans-serif; letter-spacing: 0; margin-bottom: 7
 .employee-card p { color: #929990; font-size: 10px; margin: 0; }
 .employee-actions { border-top: 1px solid #f0f1ed; margin-top: 10px; padding-top: 7px; }
 .report-panel { padding-bottom: 16px; }
+.report-filters { align-items: flex-end; background: #fff; border: 1px solid var(--line); border-radius: 8px; justify-content: flex-start; padding: 12px; }
+.report-filter { display: grid; gap: 5px; }
+.report-filter span { color: #788073; font-size: 9px; font-weight: 600; }
+.report-request-panel { margin-bottom: 16px; }
 .report-bars { display: grid; gap: 13px; padding: 4px 18px 18px; }
 .report-bar-row { display: grid; gap: 7px; }
 .report-bar-label { align-items: baseline; display: flex !important; justify-content: space-between; width: 100%; }
@@ -318,6 +322,8 @@ textarea.form-control { height: 75px; padding: 10px; resize: vertical; }
 }
 @media (max-width: 760px) {
   .settings-grid { grid-template-columns: 1fr; }
+  .report-filters { align-items: stretch; flex-direction: column; }
+  .report-filter, .report-filter .filter-select { width: 100%; }
   .setting-line { align-items: flex-start; flex-direction: column; gap: 10px; }
   .setting-line div:first-child { max-width: none; }
   .setting-input, .setting-input-wide { box-sizing: border-box; max-width: none; text-align: left; width: 100%; }

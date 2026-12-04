@@ -74,6 +74,9 @@ let calendarDate = new Date();
 let requestFilter = "Todos";
 let searchTerm = "";
 let calendarDepartment = "Todos";
+let reportYear = String(new Date().getFullYear());
+let reportDepartment = "Todos";
+let reportStatus = "Todos";
 let windowAudit = [];
 let toastTimeout;
 
@@ -144,6 +147,20 @@ async function syncBackendRequest(request) {
   const { data, error } = await backend.from("leave_requests").insert(payload).select("id").single();
   if (error) throw error;
   request.id = data.id;
+  return data.id;
+}
+
+async function sendLeaveEmail(event, requestId) {
+  if (!backend || isDemoSession || !requestId) return;
+  const { data, error } = await backend.functions.invoke("send-leave-email", {
+    body: { event, requestId },
+  });
+  if (error) {
+    console.warn("O pedido foi guardado, mas o email não foi enviado.", error);
+    showToast("Pedido guardado; email indisponível. Verifique a configuração do serviço de email.");
+  } else if (data?.sent === false && data.reason === "email_provider_not_configured") {
+    showToast("Pedido guardado; falta configurar o email automático.");
+  }
 }
 
 async function syncBackendDecision(id, status, decisionNote = "") {
@@ -291,6 +308,27 @@ function render() {
   else if (currentView === "equipa") page.innerHTML = renderTeamPage();
   else if (currentView === "administracao") page.innerHTML = renderAdminPage();
   else page.innerHTML = renderOverview();
+  if (currentView === "relatorios" && isManager()) renderReportControls();
+}
+
+function renderReportControls() {
+  const heading = page.querySelector(".page-heading");
+  if (!heading) return;
+  const years = [...new Set([new Date().getFullYear(), ...state.requests.map((request) => dateAtNoon(request.start).getFullYear())])].sort((a, b) => b - a);
+  const filters = document.createElement("div");
+  filters.className = "toolbar-row report-filters";
+  filters.innerHTML = `<label class="report-filter"><span>Ano</span><select class="filter-select" id="report-year"><option value="Todos" ${reportYear === "Todos" ? "selected" : ""}>Todos</option>${years.map((year) => `<option value="${year}" ${reportYear === String(year) ? "selected" : ""}>${year}</option>`).join("")}</select></label><label class="report-filter"><span>Departamento</span><select class="filter-select" id="report-department"><option>Todos</option>${[...new Set(state.people.map((person) => person.department))].map((department) => `<option ${reportDepartment === department ? "selected" : ""}>${escapeHtml(department)}</option>`).join("")}</select></label><label class="report-filter"><span>Estado dos pedidos</span><select class="filter-select" id="report-status">${["Todos", "Pendente", "Aprovado", "Rejeitado", "Cancelado"].map((status) => `<option ${reportStatus === status ? "selected" : ""}>${status}</option>`).join("")}</select></label>`;
+  heading.insertAdjacentElement("afterend", filters);
+
+  const requests = reportFilteredRequests();
+  const rows = requests.length ? requests.map((request) => {
+    const person = personById(request.userId);
+    return `<tr><td>${escapeHtml(person?.name || "Colaborador")}</td><td>${escapeHtml(person?.department || "")}</td><td>${shortDate.format(dateAtNoon(request.start))} – ${shortDate.format(dateAtNoon(request.end))}</td><td>${request.days}</td><td><span class="status-pill ${statusClass(request.status)}">${escapeHtml(request.status)}</span></td></tr>`;
+  }).join("") : `<tr><td colspan="5"><div class="empty-state">Sem pedidos para os filtros selecionados.</div></td></tr>`;
+  const table = document.createElement("section");
+  table.className = "panel report-request-panel";
+  table.innerHTML = `<div class="panel-header"><div><h2 class="panel-title">Pedidos no período</h2><p class="panel-note">${requests.length} resultados</p></div></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Colaborador</th><th>Departamento</th><th>Período</th><th>Dias</th><th>Estado</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  page.querySelector(".audit-panel")?.insertAdjacentElement("beforebegin", table);
 }
 
 function renderOverview() {
@@ -413,8 +451,8 @@ function printReport() {
   window.print();
 }
 
-function exportVisibleRequests() {
-  const requests = visibleRequests();
+function exportVisibleRequests(requests) {
+  if (!requests) requests = currentView === "relatorios" ? reportFilteredRequests() : visibleRequests();
   const csvRows = [["Colaborador", "Tipo", "Início", "Fim", "Dias", "Estado"], ...requests.map((request) => [
     personById(request.userId)?.name || "", request.type, request.start, request.end, request.days, request.status,
   ])];
@@ -475,13 +513,15 @@ function renderCalendarPage() {
 
 function renderReportsPage() {
   if (!isManager()) return renderOverview();
-  const approved = state.requests.filter((request) => request.status === "Aprovado");
-  const pending = state.requests.filter((request) => request.status === "Pendente");
-  const rejected = state.requests.filter((request) => request.status === "Rejeitado");
-  const totalPeople = state.people.length;
+  const filteredRequests = reportScopedRequests();
+  const approved = filteredRequests.filter((request) => request.status === "Aprovado");
+  const pending = filteredRequests.filter((request) => request.status === "Pendente");
+  const rejected = filteredRequests.filter((request) => request.status === "Rejeitado");
+  const visiblePeople = state.people.filter((person) => person.isActive !== false && (reportDepartment === "Todos" || person.department === reportDepartment));
+  const totalPeople = visiblePeople.length;
   const approvedDays = approved.reduce((sum, request) => sum + request.days, 0);
-  const departmentRows = [...new Set(state.people.map((person) => person.department))].map((department) => {
-    const people = state.people.filter((person) => person.department === department);
+  const departmentRows = [...new Set(visiblePeople.map((person) => person.department))].map((department) => {
+    const people = visiblePeople.filter((person) => person.department === department);
     const ids = new Set(people.map((person) => String(person.id)));
     const days = approved.filter((request) => ids.has(String(request.userId))).reduce((sum, request) => sum + request.days, 0);
     const percent = totalPeople ? Math.min(100, Math.round(days / Math.max(1, totalPeople * 22) * 100)) : 0;
@@ -567,7 +607,9 @@ function newRequestModal() {
     const request = { id: `r-${Date.now()}`, userId, start, end, days, type: form.get("type"), status: "Pendente", note: form.get("note"), created: dateOffset(0) }; 
     state.requests.unshift(request);
     save(); closeModal(); render(); showToast("Pedido enviado para aprovação.");
-    syncBackendRequest(request).catch(() => showToast("O pedido foi guardado localmente. Verifique o Supabase."));
+    syncBackendRequest(request)
+      .then((id) => sendLeaveEmail("submitted", id))
+      .catch(() => showToast("O pedido foi guardado localmente. Verifique o Supabase."));
   });
   const startInput = modalLayer.querySelector("#request-start");
   const endInput = modalLayer.querySelector("#request-end");
@@ -678,7 +720,9 @@ async function changeRequest(id, status) {
   save(); render();
   showToast(status === "Aprovado" ? "Pedido aprovado." : status === "Rejeitado" ? "Pedido rejeitado." : "Pedido cancelado.");
   if (backend && !isDemoSession) {
-    syncBackendDecision(id, status, decisionNote).catch(() => showToast("A decisão foi alterada localmente. Verifique o Supabase."));
+    syncBackendDecision(id, status, decisionNote)
+      .then(() => status === "Aprovado" ? sendLeaveEmail("approved", id) : status === "Rejeitado" ? sendLeaveEmail("rejected", id) : undefined)
+      .catch(() => showToast("A decisão foi alterada localmente. Verifique o Supabase."));
   }
 }
 
@@ -772,10 +816,31 @@ document.addEventListener("input", (event) => {
 document.addEventListener("change", (event) => {
   if (event.target.id === "status-filter") { requestFilter = event.target.value; render(); }
   if (event.target.id === "calendar-department") { calendarDepartment = event.target.value; render(); }
+  if (event.target.id === "report-year") { reportYear = event.target.value; render(); }
+  if (event.target.id === "report-department") { reportDepartment = event.target.value; render(); }
+  if (event.target.id === "report-status") { reportStatus = event.target.value; render(); }
 });
 
 if (backend && !isDemoSession) {
   syncBackendData();
 } else {
   render();
+}
+
+function reportFilteredRequests() {
+  return state.requests.filter((request) => {
+    const person = personById(request.userId);
+    const matchesYear = reportYear === "Todos" || dateAtNoon(request.start).getFullYear() === Number(reportYear);
+    const matchesDepartment = reportDepartment === "Todos" || person?.department === reportDepartment;
+    const matchesStatus = reportStatus === "Todos" || request.status === reportStatus;
+    return matchesYear && matchesDepartment && matchesStatus;
+  });
+}
+
+function reportScopedRequests() {
+  return state.requests.filter((request) => {
+    const person = personById(request.userId);
+    return (reportYear === "Todos" || dateAtNoon(request.start).getFullYear() === Number(reportYear))
+      && (reportDepartment === "Todos" || person?.department === reportDepartment);
+  });
 }
