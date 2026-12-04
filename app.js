@@ -30,6 +30,7 @@ function makeSeed() {
   return {
     people: structuredClone(PEOPLE),
     requests: [],
+    teamVacations: [],
     currentUserId: String(window.APP_USER.id),
     settings: { annualDays: 22, conflictLimit: 2, notifications: true, companyName: "Nexona Area", planName: "Plano Equipa" },
   };
@@ -97,12 +98,13 @@ function save() {
 async function syncBackendData() {
   if (!backend || isDemoSession) return;
   try {
-    const [{ data: profiles }, { data: requests }, { data: notifications }, { data: audit }, { data: company }] = await Promise.all([
+    const [{ data: profiles }, { data: requests }, { data: notifications }, { data: audit }, { data: company }, teamCalendar] = await Promise.all([
       backend.from("profiles").select("id, full_name, role, department, job_title, hire_date, annual_leave_days, is_active, email_notifications, in_app_notifications"),
       backend.from("leave_requests").select("id, user_id, start_date, end_date, days_count, absence_type, note, status, decision_note, created_at"),
       backend.from("notifications").select("id, title, message, read_at, created_at").order("created_at", { ascending: false }).limit(20),
       backend.from("leave_audit").select("request_id, actor_id, action, note, created_at").order("created_at", { ascending: false }).limit(100),
       backend.from("company_settings").select("company_name, plan_name, annual_days, conflict_limit, notifications_enabled").eq("id", 1).maybeSingle(),
+      isManager() ? Promise.resolve({ data: [], error: null }) : backend.rpc("get_team_vacation_calendar"),
     ]);
     if (profiles?.length) {
       const palette = ["#e7e4f1", "#dcebd9", "#f5ddd0", "#d8e7eb", "#f3e3aa"];
@@ -120,6 +122,15 @@ async function syncBackendData() {
         id: request.id, userId: request.user_id, start: request.start_date, end: request.end_date,
         days: request.days_count, type: request.absence_type, status: request.status,
         note: request.note, created: request.created_at.slice(0, 10), decisionNote: request.decision_note,
+      }));
+    }
+    if (!isManager()) {
+      if (teamCalendar.error) console.warn("Não foi possível carregar o calendário da equipa.", teamCalendar.error);
+      state.teamVacations = (teamCalendar.data || []).map((vacation) => ({
+        employeeName: vacation.employee_name,
+        start: vacation.start_date,
+        end: vacation.end_date,
+        status: "Aprovado",
       }));
     }
     if (company) {
@@ -352,7 +363,7 @@ function renderOverview() {
         <article class="metric-card"><div class="metric-top">Próximas férias <span class="metric-icon yellow">▦</span></div><div class="metric-value"><strong>${daysUntilNext ?? "—"}</strong><span>${daysUntilNext === null ? "sem data" : daysUntilNext === 1 ? "dia" : "dias"}</span></div><div class="metric-foot">${nextHoliday ? `${shortDate.format(dateAtNoon(nextHoliday.start))} – ${shortDate.format(dateAtNoon(nextHoliday.end))}` : "Ainda sem férias aprovadas"}</div></article>
       </section>
       <section class="dashboard-columns">
-        <article class="panel"><div class="panel-header"><div><h2 class="panel-title">O meu calendário</h2><p class="panel-note">Os teus pedidos e férias aprovadas</p></div><button class="text-link" data-view="calendario">Abrir calendário ↗</button></div>${renderMiniCalendar()}</article>
+        <article class="panel"><div class="panel-header"><div><h2 class="panel-title">Calendário de férias</h2><p class="panel-note">Férias aprovadas da equipa e os teus pedidos</p></div><button class="text-link" data-view="calendario">Abrir calendário ↗</button></div>${renderMiniCalendar()}</article>
         <article class="panel team-panel"><div class="panel-header"><div><h2 class="panel-title">Próximas férias</h2><p class="panel-note">Os teus períodos aprovados</p></div><button class="text-link" data-view="pedidos">Os meus pedidos ↗</button></div><div class="team-list">${renderUpcomingRows(upcoming.slice(0, 4))}</div></article>
       </section>
       <section class="panel activity-panel"><div class="panel-header"><div><h2 class="panel-title">Atividade dos meus pedidos</h2><p class="panel-note">Acompanha as alterações recentes</p></div><button class="text-link" data-view="pedidos">Ver pedidos ↗</button></div><div class="activity-list">${renderActivity()}</div></section>`;
@@ -473,9 +484,12 @@ function renderRequestsPage() {
 }
 
 function filteredCalendarRequests() {
+  if (!isManager()) {
+    const ownPending = state.requests.filter((request) => String(request.userId) === String(currentUser().id) && request.status === "Pendente");
+    return [...ownPending, ...state.teamVacations];
+  }
   return state.requests.filter((request) => {
-    if (!isManager() && String(request.userId) !== String(currentUser().id)) return false;
-    if (isManager() && calendarDepartment !== "Todos") {
+    if (calendarDepartment !== "Todos") {
       const person = personById(request.userId);
       if (person?.department !== calendarDepartment) return false;
     }
@@ -497,7 +511,8 @@ function monthCells(date, full = false) {
     const events = filteredCalendarRequests().filter((request) => iso >= request.start && iso <= request.end);
     const chips = full ? events.slice(0, 2).map((request) => {
       const person = personById(request.userId);
-      return person ? `<span class="event-chip ${request.status === "Pendente" ? "pending" : "approved"}">${escapeHtml(person.name.split(" ")[0])} · ${request.status === "Pendente" ? "Pendente" : "Férias"}</span>` : "";
+      const employeeName = request.employeeName || person?.name;
+      return employeeName ? `<span class="event-chip ${request.status === "Pendente" ? "pending" : "approved"}">${escapeHtml(employeeName.split(" ")[0])} · ${request.status === "Pendente" ? "Pendente" : "Férias"}</span>` : "";
     }).join("") + (events.length > 2 ? `<span class="event-overflow">+${events.length - 2} mais</span>` : "") : events.length ? `<span class="day-dots">${events.slice(0, 3).map((request) => `<i class="${request.status === "Pendente" ? "pending" : "approved"}"></i>`).join("")}</span>` : `<span class="day-dots"></span>`;
     markup += `<div class="calendar-day ${current.getMonth() !== month ? "outside" : ""} ${iso === dateOffset(0) ? "today" : ""}"><span>${current.getDate()}</span>${chips}</div>`;
   }
@@ -506,9 +521,10 @@ function monthCells(date, full = false) {
 
 function renderCalendarPage() {
   const title = monthFormat.format(calendarDate).replace(/^./, (letter) => letter.toUpperCase());
-  const heading = isManager() ? ["PLANEAMENTO", "Calendário da equipa", "Visualiza as férias aprovadas e os pedidos pendentes da equipa."] : ["ESPAÇO PESSOAL", "O meu calendário", "Consulta apenas os teus pedidos e períodos de férias."];
+  const heading = isManager() ? ["PLANEAMENTO", "Calendário da equipa", "Visualiza as férias aprovadas e os pedidos pendentes da equipa."] : ["EQUIPA", "Calendário de férias", "Vê as férias aprovadas da equipa e os teus pedidos pendentes."];
   const departmentOptions = isManager() ? [`<select class="filter-select" id="calendar-department"><option>Todos</option>${[...new Set(state.people.map((person) => person.department))].map((department) => `<option ${calendarDepartment === department ? "selected" : ""}>${escapeHtml(department)}</option>`).join("")}</select>`] : [""];
-  return `${pageHeading(heading[0], heading[1], heading[2], `<button class="secondary-button" data-action="today"><span class="button-icon">◷</span>Hoje</button>`)}${departmentOptions[0] ? `<div class="calendar-filter">${departmentOptions[0]}</div>` : ""}<div class="calendar-page-toolbar"><span class="calendar-month">${title}</span><div class="calendar-controls"><button data-action="calendar-prev" aria-label="Mês anterior">‹</button><button data-action="calendar-next" aria-label="Mês seguinte">›</button></div></div><section class="full-calendar"><div class="calendar-grid">${monthCells(calendarDate, true)}</div></section><div class="calendar-legend"><span><i class="legend-approved"></i>Férias aprovadas</span><span><i class="legend-pending"></i>Pedido pendente</span></div>`;
+  const legend = isManager() ? `<span><i class="legend-approved"></i>Férias aprovadas</span><span><i class="legend-pending"></i>Pedido pendente</span>` : `<span><i class="legend-approved"></i>Férias aprovadas da equipa</span><span><i class="legend-pending"></i>O meu pedido pendente</span>`;
+  return `${pageHeading(heading[0], heading[1], heading[2], `<button class="secondary-button" data-action="today"><span class="button-icon">◷</span>Hoje</button>`)}${departmentOptions[0] ? `<div class="calendar-filter">${departmentOptions[0]}</div>` : ""}<div class="calendar-page-toolbar"><span class="calendar-month">${title}</span><div class="calendar-controls"><button data-action="calendar-prev" aria-label="Mês anterior">‹</button><button data-action="calendar-next" aria-label="Mês seguinte">›</button></div></div><section class="full-calendar"><div class="calendar-grid">${monthCells(calendarDate, true)}</div></section><div class="calendar-legend">${legend}</div>`;
 }
 
 function renderReportsPage() {
@@ -688,7 +704,7 @@ function editEmployeeModal(id) {
 }
 
 function openHelpModal() {
-  const employeeHelp = `<div class="help-list"><details open><summary>Como submeto um pedido de férias?</summary><p>Escolha “Novo pedido”, selecione as datas e envie para aprovação do responsável.</p></details><details><summary>Como acompanho o meu pedido?</summary><p>Abra “Pedidos”. Os pedidos pendentes aguardam decisão, os aprovados foram aceites e os rejeitados não avançam.</p></details><details><summary>Posso cancelar um pedido?</summary><p>Enquanto estiver pendente, pode cancelá-lo na página “Pedidos”. Depois de aprovado ou rejeitado, apenas o administrador pode alterar o estado.</p></details><details><summary>Como consulto o meu calendário?</summary><p>O calendário mostra apenas os seus pedidos pendentes e férias aprovadas. Não são apresentados dados de outros funcionários.</p></details><details><summary>Como são calculados os meus dias disponíveis?</summary><p>Em Portugal continental, o mínimo anual é de 22 dias úteis. Fins de semana e feriados nacionais não são descontados. Quem foi admitido durante o ano pode ter direito proporcional.</p></details></div>`;
+  const employeeHelp = `<div class="help-list"><details open><summary>Como submeto um pedido de férias?</summary><p>Escolha “Novo pedido”, selecione as datas e envie para aprovação do responsável.</p></details><details><summary>Como acompanho o meu pedido?</summary><p>Abra “Pedidos”. Os pedidos pendentes aguardam decisão, os aprovados foram aceites e os rejeitados não avançam.</p></details><details><summary>Posso cancelar um pedido?</summary><p>Enquanto estiver pendente, pode cancelá-lo na página “Pedidos”. Depois de aprovado ou rejeitado, apenas o administrador pode alterar o estado.</p></details><details><summary>Como consulto o calendário da equipa?</summary><p>O calendário mostra nomes e datas das férias aprovadas da equipa, além dos teus pedidos pendentes. Não mostra notas nem outros tipos de ausência.</p></details><details><summary>Como são calculados os meus dias disponíveis?</summary><p>Em Portugal continental, o mínimo anual é de 22 dias úteis. Fins de semana e feriados nacionais não são descontados. Quem foi admitido durante o ano pode ter direito proporcional.</p></details></div>`;
   const managerHelp = `<div class="help-list"><details open><summary>Como aprovo ou rejeito pedidos?</summary><p>Abra “Pedidos”, consulte os pedidos pendentes da equipa e escolha “Aprovar” ou “Rejeitar”.</p></details><details><summary>Como funciona o calendário da equipa?</summary><p>O calendário apresenta pedidos pendentes e férias aprovadas de todos os colaboradores, com cores e legenda distintas.</p></details><details><summary>Como adiciono um funcionário?</summary><p>Aceda a “Equipa”, escolha “Adicionar” e indique nome, perfil, departamento, data de admissão e dias anuais.</p></details><details><summary>Como altero as regras da empresa?</summary><p>Entre em “Administração” para definir dias anuais por defeito, limite de ausências simultâneas e notificações.</p></details><details><summary>Como são calculadas as férias?</summary><p>O sistema usa 22 dias úteis como mínimo em Portugal continental, excluindo fins de semana e feriados. No ano de admissão pode aplicar o direito proporcional.</p></details></div>`;
   const role = isManager() ? "Administrador" : "Funcionário";
   modalLayer.innerHTML = `<section class="modal help-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><header class="modal-header"><div><h2 id="modal-title">Centro de apoio</h2><p>${role} · Respostas ao seu perfil</p></div><button class="modal-close" type="button" data-action="close-modal" aria-label="Fechar">×</button></header><div class="modal-form">${isManager() ? managerHelp : employeeHelp}<div class="modal-footer"><button type="button" class="primary-button" data-action="close-modal">Fechar</button></div></div></section>`;

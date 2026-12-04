@@ -108,6 +108,29 @@ create policy "profiles_select_own_or_manager"
   on public.profiles for select to authenticated
   using (id = (select auth.uid()) or public.is_manager());
 
+create or replace function public.get_team_vacation_calendar()
+returns table (employee_name text, start_date date, end_date date)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select p.full_name, r.start_date, r.end_date
+  from public.leave_requests as r
+  join public.profiles as p on p.id = r.user_id
+  where exists (
+      select 1 from public.profiles as viewer
+      where viewer.id = (select auth.uid()) and viewer.is_active
+    )
+    and p.is_active
+    and r.status = 'Aprovado'
+    and r.absence_type = 'Férias'
+  order by r.start_date, p.full_name;
+$$;
+
+revoke all on function public.get_team_vacation_calendar() from public, anon;
+grant execute on function public.get_team_vacation_calendar() to authenticated;
+
 drop policy if exists "leave_select_own_or_manager" on public.leave_requests;
 create policy "leave_select_own_or_manager"
   on public.leave_requests for select to authenticated
@@ -194,11 +217,12 @@ security definer
 set search_path = ''
 as $$
 begin
-  insert into public.profiles (id, full_name, email)
+  insert into public.profiles (id, full_name, email, is_active)
   values (
     new.id,
     coalesce(nullif(new.raw_user_meta_data ->> 'full_name', ''), split_part(coalesce(new.email, 'Colaborador'), '@', 1)),
-    new.email
+    new.email,
+    false
   );
   return new;
 end;
